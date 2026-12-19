@@ -1,0 +1,7 @@
+*
+!project.godot
+!scripts/
+!server/
+**/.env*
+**/node_modules
+**/*.env

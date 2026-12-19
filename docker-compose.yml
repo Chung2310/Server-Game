@@ -1,0 +1,17 @@
+services:
+  arena:
+    image: ${SERVER_IMAGE:?missing SERVER_IMAGE}
+    env_file: ./server.env
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${ARENA_PORT:-24580}:24580"
+    networks: [default_network]
+    healthcheck:
+      test: ["CMD", "node", "server/health.mjs"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+networks:
+  default_network:
+    external: true
+    name: ${ARENA_NETWORK:-default_network}

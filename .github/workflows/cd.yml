@@ -1,0 +1,81 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [develop, production]
+  pull_request:
+    branches: [develop, production]
+  workflow_dispatch:
+
+concurrency:
+  group: arena-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    name: Build and test server
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    services:
+      mongo:
+        image: mongo:8.0
+        ports: ['27017:27017']
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.runCommand({ping:1})'"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+    outputs:
+      image: ${{ steps.publish.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build runtime image
+        run: docker build -t arena:ci .
+      - name: Test accounts, simulation and WebSocket matches
+        run: |
+          docker run --rm --network host -v "$PWD/tools:/app/tools:ro" \
+            -e MONGODB_URI=mongodb://127.0.0.1:27017/spellbound_ci arena:ci bash tools/ci.sh
+      - name: Publish tested image to GHCR
+        id: publish
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/production')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker tag arena:ci "$image:sha-$GITHUB_SHA"
+          docker push "$image:sha-$GITHUB_SHA"
+          echo "image=$(docker inspect --format '{{index .RepoDigests 0}}' "$image:sha-$GITHUB_SHA")" >> "$GITHUB_OUTPUT"
+          docker tag arena:ci "$image:$GITHUB_REF_NAME"
+          docker push "$image:$GITHUB_REF_NAME"
+
+  deploy:
+    name: Deploy ${{ github.ref_name }}
+    needs: ci
+    if: needs.ci.outputs.image != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install release and check readiness
+        env:
+          SERVER_IMAGE: ${{ needs.ci.outputs.image }}
+          GH_TOKEN: ${{ github.token }}
+          SSH_HOST: ${{ secrets[github.ref_name == 'production' && 'SSH_HOST_PROD' || 'SSH_HOST'] }}
+          SSH_USER: ${{ secrets[github.ref_name == 'production' && 'SSH_USER_PROD' || 'SSH_USER'] }}
+          SSH_PORT: ${{ secrets[github.ref_name == 'production' && 'SSH_PORT_PROD' || 'SSH_PORT'] }}
+          SSH_KEY: ${{ secrets[github.ref_name == 'production' && 'SSH_KEY_PROD' || 'SSH_KEY'] }}
+          ENV_FILE: ${{ secrets[github.ref_name == 'production' && 'ENV_FILE_PROD' || 'ENV_FILE'] }}
+          KNOWN_HOSTS: ${{ secrets[github.ref_name == 'production' && 'SSH_KNOWN_HOSTS_PROD' || 'SSH_KNOWN_HOSTS'] }}
+        run: bash tools/deploy.sh
