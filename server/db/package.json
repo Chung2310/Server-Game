@@ -1,0 +1,11 @@
+{
+  "name": "spellbound-accounts",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "mongodb": "7.10.1"
+  }
+}
