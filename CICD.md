@@ -1,62 +1,29 @@
 # CI/CD cho Pixel VFX Server
 
-Tài liệu này đề xuất cách áp dụng workflow `.github/workflows/cd.yml` của `Igen-ERP-chuẩn` cho Spellbound Arena Server. Dự án hiện chưa có workflow GitHub Actions, Dockerfile hay tệp Compose. Có thể chạy phần kiểm thử ngay khi đã cài đủ công cụ. Phần triển khai mô tả cấu hình cần bổ sung.
-
-## Khi nào triển khai?
+Xem [các lần chạy trên GitHub Actions](https://github.com/Chung2310/Server-Game/actions/workflows/cd.yml). Workflow [cd.yml](.github/workflows/cd.yml) chạy khi có push hoặc pull request vào `develop` và `production`. Để chạy thủ công, chọn **Actions → CI/CD Pipeline → Run workflow** rồi chọn nhánh.
 
 | Sự kiện | Kiểm tra | Phát hành |
 | --- | --- | --- |
-| Pull request vào `develop` hoặc `production` | Chạy CI, build thử image | Không đẩy image hoặc truy cập VPS |
-| Push hoặc merge vào `develop` | Chạy CI | Đẩy image lên GHCR, triển khai staging |
-| Push hoặc merge vào `production` | Chạy CI | Đẩy image lên GHCR, triển khai production |
+| Pull request | Build image và kiểm thử | Không đẩy image hoặc truy cập VPS |
+| Push hoặc chạy thủ công trên `develop` | Build image và kiểm thử | GHCR và staging |
+| Push hoặc chạy thủ công trên `production` | Build image và kiểm thử | GHCR và production |
 
-Giữ ba job nối tiếp của ERP là `ci-checks` → `build-image` → `deploy`. Nếu một job lỗi, dừng các job sau. Nhóm các lượt chạy theo workflow và Git ref. Chỉ hủy lượt chạy cũ của pull request để tránh ngắt một lần triển khai đang diễn ra.
+## 1. Build và kiểm thử
 
-## 1. Kiểm thử trên runner Linux
+Job `ci` build [Dockerfile](Dockerfile) với Node.js 24 và Godot 4.8 cho Linux amd64. Runner khởi động MongoDB 8 tạm trên cổng 27017 rồi chạy [tools/ci.sh](tools/ci.sh) bên trong image. Bài kiểm thử bao gồm cấu hình, admin, mô phỏng chiến đấu, tài khoản, tiến trình và trận đấu WebSocket. Hai bài kiểm thử tài khoản và tiến trình dùng cổng 24581.
 
-Chạy từ thư mục chứa `project.godot`. Cài Godot 4.8 và Node.js 24 vào `PATH`. Khởi động MongoDB tạm cho riêng job và chờ MongoDB nhận kết nối trên cổng 27017. Không cấp secrets của VPS cho job này.
-
-Đoạn Bash dưới đây chạy trong một bước để server và các bài kiểm thử cùng dùng một database. Hai bài kiểm thử tài khoản và tiến trình dùng cố định cổng 24581. Cờ `--test-match` chọn collection `players_test`.
+Để chạy lại trên Linux có Docker và MongoDB thử nghiệm riêng tại 127.0.0.1:27017, chạy từ thư mục chứa `project.godot`. Không dùng database thật. Bài kiểm tra admin tạo và xóa database ngẫu nhiên trên MongoDB local.
 
 ```bash
-set -euo pipefail
-export MONGODB_URI=mongodb://127.0.0.1:27017/spellbound_ci
-npm ci --prefix server/db
-node server/db/check_config.mjs
-node server/db/check_admin.mjs
-godot --headless --fixed-fps 60 --script tools/check_simulation.gd
-
-log=$(mktemp)
-godot --headless --script server/main.gd -- \
-  --bind=127.0.0.1 --port=24581 --test-match >"$log" 2>&1 &
-pid=$!
-trap 'kill "$pid" 2>/dev/null || true; wait "$pid" || true' EXIT
-ready() {
-  grep -qF 'ROOM SERVER READY' "$log" &&
-  grep -qF 'MongoDB accounts ready' "$log"
-}
-for attempt in {1..60}; do
-  ready && break
-  kill -0 "$pid" 2>/dev/null || break
-  sleep 1
-done
-if ! ready; then
-  cat "$log"
-  exit 1
-fi
-node tools/check_accounts.mjs
-node tools/check_progress.mjs
-node tools/check_server.mjs ws://127.0.0.1:24581
+docker build -t arena:ci .
+docker run --rm --network host -v "$PWD/tools:/app/tools:ro" \
+  -e MONGODB_URI=mongodb://127.0.0.1:27017/spellbound_ci arena:ci bash tools/ci.sh
 ```
 
-Chỉ cho qua CI khi tất cả lệnh thành công. Nếu chỉ thấy `ROOM SERVER READY`, kiểm tra tiến trình Node, driver MongoDB và URI. Server có thể mở cổng trước khi dịch vụ tài khoản sẵn sàng. Khi thay đổi giao thức hoặc luật chơi, kiểm tra thêm với client theo [ROOMS.md](ROOMS.md).
+## 2. Phát hành image
 
-## 2. Đóng gói và đẩy image lên GHCR
+Sau khi kiểm thử thành công, job `ci` dùng `GITHUB_TOKEN` đẩy chính image đã kiểm thử lên `ghcr.io/chung2310/server-game` với tag nhánh và `sha-<commit>`. Job `deploy` nhận digest qua `SERVER_IMAGE`. Các lần triển khai cùng nhánh được chạy lần lượt.
 
-- Tạo `Dockerfile` với Godot 4.8 và Node.js 24. Chép `server/db/package*.json` trước, chạy `npm ci --omit=dev --prefix server/db`, rồi chép `project.godot`, `scripts/` và `server/`. Chạy bằng người dùng không có quyền root. Server không cần import tài nguyên đồ họa.
-- Thêm `**/.env`, `**/node_modules`, `.godot` và `.git` vào `.dockerignore`. Không đưa thông tin đăng nhập vào image.
-- Dùng Docker Buildx. Với push, cấp `contents: read` và `packages: write` cho job build, đăng nhập `ghcr.io` bằng `github.actor` và `GITHUB_TOKEN`. Gắn tag theo nhánh và commit như ERP. Dùng tên repository viết thường.
-- Truyền tham chiếu đầy đủ `ghcr.io/<owner>/<repo>@sha256:<digest>` từ kết quả build sang job deploy qua biến `SERVER_IMAGE`. Dùng digest để triển khai đúng bản đã kiểm tra kể cả khi tag nhánh vừa thay đổi.
 
 ## 3. Triển khai lên VPS
 
@@ -72,36 +39,20 @@ Tạo secrets trong GitHub Actions theo quy ước ERP. Dùng [.env.example](.en
 
 Mỗi tệp cấu hình cần `MONGODB_URI` trỏ tới database riêng mà container truy cập được. Nếu MongoDB chạy trong container khác, dùng tên dịch vụ trên mạng Docker chung. Xem [cấu hình tài khoản](ROOMS.md) để đặt thông tin xác thực. Giữ URI trên server. Client chỉ cần `GAME_SERVER_URL` trỏ tới địa chỉ `wss://` công khai.
 
-Mẫu `docker-compose.yml` dưới đây giả định mỗi môi trường có VPS riêng, reverse proxy chạy trên host và Dockerfile dùng lệnh mặc định có thể ghi đè bằng `command`.
+## 4. Kiểm tra và khôi phục
 
-```yaml
-services:
-  arena:
-    image: ${SERVER_IMAGE:?missing SERVER_IMAGE}
-    env_file: ./server.env
-    command: ["godot", "--headless", "--script", "server/main.gd", "--", "--bind=0.0.0.0", "--port=24580"]
-    ports:
-      - "127.0.0.1:24580:24580"
-    restart: unless-stopped
-```
+VPS cần Bash, Docker Compose v2 hỗ trợ `up --wait`, quyền truy cập Docker và mạng Docker ngoài `default_network` dùng chung với MongoDB. Mặc định mỗi môi trường dùng VPS riêng. Có thể đặt `ARENA_NETWORK` và `ARENA_PORT` trong môi trường shell của tài khoản SSH để đổi mạng và cổng host. Đặt thêm secret `SSH_KNOWN_HOSTS` hoặc `SSH_KNOWN_HOSTS_PROD` chứa dòng known_hosts đã xác minh để kiểm tra khóa máy chủ. Khi thiếu, runner chấp nhận khóa trong lần kết nối đầu của mỗi job.
 
-Godot nghe trên mọi giao diện trong container để nhận kết nối qua Docker. Trên VPS, chỉ reverse proxy ở loopback cần truy cập cổng 24580. Cấu hình TLS và WebSocket theo [hướng dẫn VPS](ROOMS.md#đưa-lên-vps). Nếu dùng chung VPS, tách thư mục, tên project Compose, cổng host và đích proxy.
+[deploy.sh](tools/deploy.sh) gửi Compose, digest và `server.env` qua SSH vào `~/pixel-vfx-server/<staging|production>/<run-id>-<attempt>/`. [release.sh](tools/release.sh) kéo image và thay container. Việc này ngắt các trận đang chạy. Cấu hình TLS và reverse proxy theo [ROOMS.md](ROOMS.md#đưa-lên-vps) để truy cập cổng nội bộ `127.0.0.1:24580`.
 
-1. Chọn secrets theo nhánh. Chép Compose vào thư mục triển khai, ví dụ `/opt/pixel-vfx-server/staging` hoặc `/opt/pixel-vfx-server/production`. Lưu digest, Compose và cấu hình của bản đang chạy để có thể khôi phục. Bảo vệ bản sao cấu hình như tệp gốc.
-2. Ghi nội dung secret môi trường vào `server.env` với quyền `600`. Truyền `SERVER_IMAGE` vào phiên SSH. Với image riêng tư, đăng nhập GHCR trên VPS bằng token có quyền đọc package qua `--password-stdin`.
-3. Chạy các lệnh sau trong thư mục triển khai. Thay container sẽ ngắt các trận đang chạy trong bộ nhớ. Chọn thời điểm không có trận trước khi chạy `up`.
+Job chỉ thành công khi container trả lời WebSocket ping và log có `MongoDB accounts ready`. Kiểm tra này không bao gồm tên miền hoặc TLS bên ngoài. Sau khi thành công, liên kết `current` trỏ đến thư mục bản vừa triển khai. Nếu bản mới lỗi khi khởi động và đã có `current`, script thử khôi phục bản trước trên VPS và vẫn báo job lỗi.
+
+Để khôi phục thủ công staging, vào thư mục bản tốt đã lưu và chạy:
 
 ```bash
-set -euo pipefail
-docker compose config --quiet
-docker compose pull arena
-docker compose up -d --pull never arena
-docker compose ps arena
-docker compose logs --since 2m arena
+cd ~/pixel-vfx-server/staging/123456789-1
+docker compose -p arena-staging up -d --wait arena
+docker compose -p arena-staging logs --tail 50 arena
 ```
 
-## Xác nhận và khôi phục
-
-Trong 60 giây, kiểm tra log **của container mới** có cả hai dòng sẵn sàng như bước CI. Từ runner, mở WebSocket tới tên miền của môi trường vừa triển khai, gửi `{"v":2,"type":"ping"}` và yêu cầu phản hồi `{"v":2,"type":"pong"}` trong 10 giây. Kiểm tra cả hai điều kiện vì ping vẫn có thể thành công khi MongoDB lỗi. Không chạy bộ kiểm thử tạo tài khoản trên production.
-
-Nếu kiểm tra thất bại sau khi thay container, đánh dấu deploy lỗi, lưu log đã che thông tin nhạy cảm và khôi phục Compose cùng `server.env` của lần triển khai tốt gần nhất. Đặt lại `SERVER_IMAGE` bằng digest đã lưu, chạy lại `pull`, `up` và hai kiểm tra trên. Khôi phục image không hoàn tác dữ liệu MongoDB hoặc phục hồi trận đã ngắt.
+Thay tên thư mục mẫu trước khi chạy. Với production, thay `staging` bằng `production` ở cả đường dẫn và tên project Compose. Giữ kín các thư mục bản cũ vì chúng chứa cấu hình môi trường. Khôi phục image không hoàn tác dữ liệu MongoDB.
